@@ -25,10 +25,7 @@ Lightweight, strictly validated building blocks in Python for configuring LLM mo
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-pip install litellm   # required when calling live models via Agent / run_llm_call()
 ```
-
-[`requirements.txt`](requirements.txt) installs `PyYAML==6.0.4`. Live completions via [`run_llm_call()`](llm_client.py) or [`Agent`](agent.py) also require `litellm`.
 
 ---
 
