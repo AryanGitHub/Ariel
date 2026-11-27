@@ -198,3 +198,5 @@ Unit tests use `unittest` and mock external `litellm` API calls (no network acce
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
 ```
+
+GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs bytecode syntax checks, the `unittest` suite, `pydoc` checks, preview runs of the example scripts, and Markdown/Quickstart YAML verification across Python `3.11`–`3.14` on pushes and pull requests to `main`.
