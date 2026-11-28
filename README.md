@@ -14,6 +14,7 @@ Lightweight, strictly validated building blocks in Python for configuring LLM mo
 | [`message_history.py`](message_history.py) | `MessageHistory` enforcing OpenAI message ordering, tool-call pairing, JSON roundtrips, and rollback | [Runtime & History](readMes/agent_runtime.md) |
 | [`tools.py`](tools.py) | `Tool` definitions, JSON Schema / `strict=True` validation, lazy `"module:func"` handlers, and sandboxed CLI `command` execution | [Tools Schema](readMes/tools_yaml_schema.md) |
 | [`tool_registry.py`](tool_registry.py) | `ToolRegistry` catalog for loading/registering tools, `.bind()` / `.bind_many()`, `subset()`, and OpenAI `tools=[...]` export | [Tools Schema](readMes/tools_yaml_schema.md) |
+| [`function_to_tool_decorator.py`](function_to_tool_decorator.py) | Standalone `@function_to_tool` / `@tool` decorator converting typed Python functions into callable `DecoratedTool(Tool)` objects | [Decorator Guide](readMes/function_to_tool_decorator.md) |
 | [`runtime.py`](runtime.py) | `AgentRuntime` and `run_agent_loop()` running a bounded `while True` tool loop with atomic per-turn rollback | [Runtime & History](readMes/agent_runtime.md) |
 | [`agent.py`](agent.py) | High-level `Agent` facade composing `LLMModel`, `MessageHistory`, `ToolRegistry`, and `AgentRuntime` (Python or YAML/JSON configs) | [Runtime & History](readMes/agent_runtime.md) |
 
@@ -181,10 +182,13 @@ print(agent.run("What is 19 + 23?"))
 - **Schema & Runtime Guides:**
   - [Models YAML Schema](readMes/models_yaml_schema.md)
   - [Tools YAML Schema](readMes/tools_yaml_schema.md)
+  - [Function-to-Tool Decorator](readMes/function_to_tool_decorator.md)
   - [Message History, LLM Client & Agent Runtime](readMes/agent_runtime.md)
 - **Runnable Examples:**
   - [`examples/example_llm_model.py`](examples/example_llm_model.py) — configuring `LLMModel` and loading from JSON/YAML strings
   - [`examples/example_llm_client.py`](examples/example_llm_client.py) — preview mode by default; pass `RUN_LIVE_LLM_CALLS=1` to invoke LiteLLM
+  - [`examples/example_function_to_tool_decorator.py`](examples/example_function_to_tool_decorator.py) — `@function_to_tool` / `@tool` schemas, `strict=True`, coercion, and `Agent` wiring (simulated by default; `RUN_LIVE_LLM_CALLS=1` for live)
+  - [`examples/example_agent_and_tools.py`](examples/example_agent_and_tools.py) — end-to-end `ModelRegistry`, `ToolRegistry` (YAML + CLI + `@tool`), `Agent.from_file()`, history persistence, and `spawn()` (simulated by default; `RUN_LIVE_LLM_CALLS=1` for live)
 
 ---
 
@@ -196,4 +200,4 @@ Unit tests use `unittest` and mock external `litellm` API calls (no network acce
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs bytecode syntax checks, the `unittest` suite, `pydoc` checks, preview runs of the example scripts, and Markdown/Quickstart YAML verification across Python `3.11`–`3.14` on pushes and pull requests to `main`.
+GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs bytecode syntax checks, the `unittest` suite, and `pydoc` checks across Python `3.11`–`3.14` on pushes and pull requests to `main`.

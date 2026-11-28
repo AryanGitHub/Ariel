@@ -43,6 +43,7 @@ jobs:
         run: |
           python -m compileall -q \
             agent.py \
+            function_to_tool_decorator.py \
             llm_client.py \
             llm_model.py \
             message_history.py \
@@ -60,6 +61,7 @@ jobs:
         run: |
           python -m pydoc \
             agent \
+            function_to_tool_decorator \
             llm_client \
             llm_model \
             message_history \
