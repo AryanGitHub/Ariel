@@ -58,6 +58,7 @@ _TOOL_ALLOWED_KEYS = frozenset(
         "timeout",
         "max_output_chars",
         "working_dir",
+        "execution_environment",
     }
 )
 
@@ -94,6 +95,9 @@ class Tool:
             explicitly set); never sent to OpenAI.
         working_dir: Optional working directory path (`cwd`) for external `command`
             execution; only valid with `command`, never sent to OpenAI.
+        execution_environment: Optional execution environment name referencing an
+            entry in `ToolRegistry` (`"native"` or `"standard-docker"`), or `None`
+            to use the registry's default environment; never sent to OpenAI.
     """
 
     name: str
@@ -107,6 +111,7 @@ class Tool:
     timeout: Optional[float] = None
     max_output_chars: Optional[int] = None
     working_dir: Optional[str] = None
+    execution_environment: Optional[str] = None
 
     def __post_init__(self) -> None:
         """Validate tool fields and normalize `parameters`, `command`, and limits.
@@ -208,6 +213,17 @@ class Tool:
             raise ValueError(
                 f"Tool '{self.name}' can only set 'timeout' or 'working_dir' when 'command' is configured."
             )
+
+        if self.execution_environment is not None:
+            if not isinstance(self.execution_environment, str):
+                raise TypeError(
+                    f"Tool '{self.name}' execution_environment must be a string or None, "
+                    f"got {type(self.execution_environment).__name__}."
+                )
+            cleaned_env = self.execution_environment.strip()
+            if not cleaned_env:
+                raise ValueError(f"Tool '{self.name}' execution_environment cannot be empty.")
+            self.execution_environment = cleaned_env
 
     @property
     def has_executor(self) -> bool:
@@ -401,6 +417,8 @@ class Tool:
             payload["max_output_chars"] = self.max_output_chars
         if self.working_dir is not None:
             payload["working_dir"] = self.working_dir
+        if self.execution_environment is not None:
+            payload["execution_environment"] = self.execution_environment
         return payload
 
     def to_json(self, indent: Optional[int] = 2) -> str:
@@ -519,12 +537,20 @@ class Tool:
                 "timeout",
                 "max_output_chars",
                 "working_dir",
+                "execution_environment",
             }
             unknown_outer = set(payload.keys()) - allowed_outer
             if unknown_outer:
                 raise ValueError(f"Unsupported outer tool keys: {sorted(unknown_outer)}.")
             unwrapped = dict(fn_block)
-            for extra_key in ("handler", "command", "timeout", "max_output_chars", "working_dir"):
+            for extra_key in (
+                "handler",
+                "command",
+                "timeout",
+                "max_output_chars",
+                "working_dir",
+                "execution_environment",
+            ):
                 if extra_key in payload and extra_key not in unwrapped:
                     unwrapped[extra_key] = payload[extra_key]
             payload = unwrapped

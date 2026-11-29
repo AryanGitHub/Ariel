@@ -34,6 +34,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import yaml
 
+from standard_docker_environment import DockerEnvironmentManager, ExecutionEnvironment
 from tools import Tool
 
 
@@ -59,25 +60,36 @@ class ToolRegistry:
         self,
         tools: Optional[Iterable[Tool]] = None,
         version: str = SCHEMA_VERSION,
+        *,
+        execution_environments: Optional[Iterable[ExecutionEnvironment]] = None,
+        workspace_dir: Optional[Union[str, os.PathLike]] = None,
     ) -> None:
         """Initialize a `ToolRegistry` with optional starting `Tool` instances.
 
         Why it exists:
             Creates an empty tool catalog keyed by `tool.name`, verifies schema
-            `version`, and optionally registers an initial set of `Tool` objects.
+            `version`, configures optional execution environments (`native` or
+            `standard-docker`), and optionally registers initial `Tool` objects.
 
         What it does:
         1. Validates `version` is in `self.SUPPORTED_SCHEMA_VERSIONS`.
-        2. Initializes `self._tools` as an empty dictionary keyed by `tool.name`.
-        3. If `tools` is provided, inserts every entry via `self.register_many(tools)`.
+        2. Validates optional `workspace_dir` and `execution_environments`.
+        3. Initializes `self._tools` as an empty dictionary keyed by `tool.name`.
+        4. If `tools` is provided, inserts every entry via `self.register_many(tools)`.
 
         Args:
             tools: Optional iterable of `Tool` instances to register initially.
             version: Catalog schema version string (defaults to `SCHEMA_VERSION`).
+            execution_environments: Optional iterable of `ExecutionEnvironment`
+                declarations referenced by registered tools.
+            workspace_dir: Optional host workspace directory mounted to
+                `/workspace` for `standard-docker` environments (`Path.cwd()` by default).
 
         Raises:
-            ValueError: If `version` is unsupported or `tools` has duplicate names.
-            TypeError: If any entry in `tools` is not a `Tool` instance.
+            ValueError: If `version` is unsupported, `execution_environments` are
+                invalid/conflicting, or `tools` has duplicate names/unknown envs.
+            TypeError: If any entry in `tools` or `execution_environments` has an
+                invalid type.
 
         Example:
             ```python
@@ -89,8 +101,38 @@ class ToolRegistry:
                 f"Unsupported schema version {version!r}. "
                 f"Supported versions: {sorted(self.SUPPORTED_SCHEMA_VERSIONS)}."
             )
+        if workspace_dir is not None:
+            if not isinstance(workspace_dir, (str, os.PathLike)):
+                raise TypeError(
+                    f"workspace_dir must be a string path or None, got {type(workspace_dir).__name__}."
+                )
+            resolved_ws = os.fspath(workspace_dir)
+            if not resolved_ws.strip():
+                raise ValueError("workspace_dir cannot be empty.")
+            self._workspace_dir: Optional[str] = resolved_ws
+        else:
+            self._workspace_dir = None
+
         self.version: str = version
+        self._execution_environments: Dict[str, ExecutionEnvironment] = {}
+        self._default_environment_name: Optional[str] = None
+        self._docker_manager: Optional[DockerEnvironmentManager] = None
         self._tools: Dict[str, Tool] = {}
+
+        if execution_environments is not None:
+            if isinstance(execution_environments, (str, bytes, Mapping)) or not isinstance(
+                execution_environments, Iterable
+            ):
+                raise TypeError(
+                    "execution_environments must be an iterable of ExecutionEnvironment instances, "
+                    f"got {type(execution_environments).__name__}."
+                )
+            merged_envs, default_name = self._validate_and_merge_environments(
+                list(execution_environments), overwrite=True
+            )
+            self._execution_environments = merged_envs
+            self._default_environment_name = default_name
+
         if tools is not None:
             self.register_many(tools)
 
@@ -191,6 +233,7 @@ class ToolRegistry:
             raise TypeError(f"Expected Tool instance, got {type(tool).__name__}.")
         if tool.name in self._tools and not overwrite:
             raise ValueError(f"Tool '{tool.name}' is already registered.")
+        self._validate_tool_environment(tool)
         self._tools[tool.name] = tool
         return tool
 
@@ -234,6 +277,7 @@ class ToolRegistry:
                     raise ValueError(f"Tool '{tool.name}' is already registered.")
                 if tool.name in seen_in_batch:
                     raise ValueError(f"Duplicate tool '{tool.name}' in batch.")
+            self._validate_tool_environment(tool)
             seen_in_batch.add(tool.name)
 
         for tool in items:
@@ -400,8 +444,11 @@ class ToolRegistry:
                 or if names collide while `overwrite=False`.
         """
         catalog_version: Optional[str] = None
-        if isinstance(parsed, dict) and ("version" in parsed or "tools" in parsed):
-            catalog_version, raw_items = _parse_catalog_payload(
+        parsed_envs: List[ExecutionEnvironment] = []
+        if isinstance(parsed, dict) and (
+            "version" in parsed or "tools" in parsed or "execution_environments" in parsed
+        ):
+            catalog_version, parsed_envs, raw_items = _parse_catalog_payload(
                 parsed, source=source, supported_versions=self.SUPPORTED_SCHEMA_VERSIONS
             )
             built = [Tool.from_dict(item) for item in raw_items]
@@ -424,10 +471,12 @@ class ToolRegistry:
                 f"got {type(parsed).__name__}."
             )
 
-        registered = self.register_many(built, overwrite=overwrite)
-        if catalog_version is not None:
-            self.version = catalog_version
-        return registered
+        return self._commit_catalog(
+            tools=built,
+            environments=parsed_envs,
+            version=catalog_version,
+            overwrite=overwrite,
+        )
 
     def bind(self, name: str, func: Callable[..., Any]) -> Tool:
         """Attach a Python callable handler to a registered tool by `name`.
@@ -610,7 +659,148 @@ class ToolRegistry:
             if name not in seen:
                 seen.add(name)
                 selected.append(self._tools[name])
-        return ToolRegistry(tools=selected, version=self.version)
+        return ToolRegistry(
+            tools=selected,
+            version=self.version,
+            execution_environments=self._execution_environments.values(),
+            workspace_dir=self._workspace_dir,
+        )
+
+    # --- Execution environments & lifecycle ---
+
+    @property
+    def workspace_dir(self) -> Optional[str]:
+        """Return configured host workspace directory mounted to `/workspace`, if set."""
+        return self._workspace_dir
+
+    @property
+    def execution_environments(self) -> Dict[str, ExecutionEnvironment]:
+        """Return a shallow copy of registered `ExecutionEnvironment` configs by name."""
+        return dict(self._execution_environments)
+
+    @property
+    def default_execution_environment(self) -> Optional[str]:
+        """Return the name of the declared `default: true` environment, or `None`."""
+        return self._default_environment_name
+
+    def resolve_environment(self, name: Optional[str] = None) -> ExecutionEnvironment:
+        """Resolve an environment name (or tool's omitted env) into an `ExecutionEnvironment`."""
+        target_name = self._default_environment_name if name is None else name
+        if target_name is None:
+            return ExecutionEnvironment(name="native", type="native")
+        if target_name in self._execution_environments:
+            return self._execution_environments[target_name]
+        if target_name == "native":
+            return ExecutionEnvironment(name="native", type="native")
+        raise ValueError(f"Unknown execution_environment '{target_name}'.")
+
+    def _validate_tool_environment(
+        self,
+        tool: Tool,
+        *,
+        envs: Optional[Mapping[str, ExecutionEnvironment]] = None,
+    ) -> None:
+        """Verify `tool.execution_environment` refers to a known or implicit-native runtime."""
+        if tool.execution_environment is None:
+            return
+        env_map = self._execution_environments if envs is None else envs
+        if tool.execution_environment not in env_map and tool.execution_environment != "native":
+            raise ValueError(
+                f"Tool '{tool.name}' references unknown execution_environment "
+                f"'{tool.execution_environment}'."
+            )
+
+    def _validate_and_merge_environments(
+        self,
+        envs: Iterable[ExecutionEnvironment],
+        *,
+        overwrite: bool,
+    ) -> Tuple[Dict[str, ExecutionEnvironment], Optional[str]]:
+        """Validate incoming `ExecutionEnvironment` objects and merge atomically."""
+        merged = dict(self._execution_environments)
+        seen_in_batch: set[str] = set()
+        batch_defaults = 0
+        for env in envs:
+            if not isinstance(env, ExecutionEnvironment):
+                raise TypeError(
+                    f"Expected ExecutionEnvironment instance, got {type(env).__name__}."
+                )
+            if env.default:
+                batch_defaults += 1
+            if not overwrite:
+                if env.name in seen_in_batch:
+                    raise ValueError(f"Duplicate execution environment '{env.name}'.")
+                if env.name in merged and merged[env.name] != env:
+                    raise ValueError(
+                        f"Execution environment '{env.name}' is already registered."
+                    )
+            elif env.name in seen_in_batch:
+                raise ValueError(f"Duplicate execution environment '{env.name}'.")
+            seen_in_batch.add(env.name)
+            merged[env.name] = env
+
+        if batch_defaults > 1:
+            raise ValueError("Only one execution environment may set 'default: true'.")
+
+        default_names = [item.name for item in merged.values() if item.default]
+        if len(default_names) > 1:
+            raise ValueError("Only one execution environment may set 'default: true'.")
+
+        return merged, (default_names[0] if default_names else None)
+
+    def _commit_catalog(
+        self,
+        *,
+        tools: List[Tool],
+        environments: List[ExecutionEnvironment],
+        version: Optional[str],
+        overwrite: bool,
+    ) -> List[Tool]:
+        """Atomically validate and apply environments, tools, and version together."""
+        merged_envs, default_name = self._validate_and_merge_environments(
+            environments, overwrite=overwrite
+        )
+        seen_in_batch: set[str] = set()
+        for tool in tools:
+            if not isinstance(tool, Tool):
+                raise TypeError(f"Expected Tool instance, got {type(tool).__name__}.")
+            if not overwrite:
+                if tool.name in self._tools:
+                    raise ValueError(f"Tool '{tool.name}' is already registered.")
+                if tool.name in seen_in_batch:
+                    raise ValueError(f"Duplicate tool '{tool.name}' in batch.")
+            self._validate_tool_environment(tool, envs=merged_envs)
+            seen_in_batch.add(tool.name)
+
+        self._execution_environments = merged_envs
+        self._default_environment_name = default_name
+        for tool in tools:
+            self._tools[tool.name] = tool
+        if version is not None:
+            self.version = version
+        return tools
+
+    def _get_docker_manager(self) -> DockerEnvironmentManager:
+        """Lazily create the registry's `DockerEnvironmentManager`."""
+        if self._docker_manager is None:
+            self._docker_manager = DockerEnvironmentManager(workspace_dir=self._workspace_dir)
+        return self._docker_manager
+
+    def close(self) -> None:
+        """Stop and remove any shared Docker containers managed by this registry."""
+        if self._docker_manager is not None:
+            try:
+                self._docker_manager.close()
+            finally:
+                self._docker_manager = None
+
+    def __enter__(self) -> ToolRegistry:
+        """Enter context manager returning this `ToolRegistry`."""
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Exit context manager and clean up any running Docker containers."""
+        self.close()
 
     # --- OpenAI export & execution ---
 
@@ -659,14 +849,18 @@ class ToolRegistry:
         """
         if name not in self._tools:
             raise KeyError(f"Tool '{name}' is not registered.")
-        return self._tools[name].execute(args)
+        tool = self._tools[name]
+        env = self.resolve_environment(tool.execution_environment)
+        if env.type == "standard-docker":
+            return self._get_docker_manager().execute_tool(tool, args, env=env)
+        return tool.execute(args)
 
     # --- File I/O & serialization ---
 
     @classmethod
     def _parse_tools_file(
         cls, path: Union[str, os.PathLike]
-    ) -> Tuple[str, List[Dict[str, Any]]]:
+    ) -> Tuple[str, List[ExecutionEnvironment], List[Dict[str, Any]]]:
         """Read and validate a versioned YAML or JSON tool catalog file.
 
         Why it exists:
@@ -762,21 +956,29 @@ class ToolRegistry:
             loaded = registry.load_file("tools.yaml", overwrite=True)
             ```
         """
-        version, raw_items = self._parse_tools_file(path)
+        version, parsed_envs, raw_items = self._parse_tools_file(path)
         loaded_tools = [Tool.from_dict(item) for item in raw_items]
-        self.register_many(loaded_tools, overwrite=overwrite)
-        self.version = version
-        return loaded_tools
+        return self._commit_catalog(
+            tools=loaded_tools,
+            environments=parsed_envs,
+            version=version,
+            overwrite=overwrite,
+        )
 
     @classmethod
-    def from_file(cls, path: Union[str, os.PathLike]) -> ToolRegistry:
+    def from_file(
+        cls,
+        path: Union[str, os.PathLike],
+        *,
+        workspace_dir: Optional[Union[str, os.PathLike]] = None,
+    ) -> ToolRegistry:
         """Create a new `ToolRegistry` directly from a YAML or JSON catalog file.
 
         Why it exists:
             Provides the standard one-line factory to load a tool catalog from disk.
 
         What it does:
-        1. Creates an empty `ToolRegistry` via `cls()`.
+        1. Creates an empty `ToolRegistry` via `cls(workspace_dir=workspace_dir)`.
         2. Loads `path` via `registry.load_file(path)` and returns it.
 
         Note:
@@ -784,6 +986,8 @@ class ToolRegistry:
 
         Args:
             path: Path to a versioned `.yaml`, `.yml`, or `.json` tool catalog.
+            workspace_dir: Optional host workspace directory mounted to `/workspace`
+                when executing `standard-docker` tools.
 
         Returns:
             Populated `ToolRegistry` instance.
@@ -798,12 +1002,17 @@ class ToolRegistry:
             registry = ToolRegistry.from_file("tools.yaml")
             ```
         """
-        registry = cls()
+        registry = cls(workspace_dir=workspace_dir)
         registry.load_file(path)
         return registry
 
     @classmethod
-    def from_yaml(cls, raw_yaml: str) -> ToolRegistry:
+    def from_yaml(
+        cls,
+        raw_yaml: str,
+        *,
+        workspace_dir: Optional[Union[str, os.PathLike]] = None,
+    ) -> ToolRegistry:
         """Create a new `ToolRegistry` directly from a YAML string.
 
         Why it exists:
@@ -811,7 +1020,7 @@ class ToolRegistry:
             catalog string, list, or single tool definition without needing a file.
 
         What it does:
-        1. Creates an empty `ToolRegistry` via `cls()`.
+        1. Creates an empty `ToolRegistry` via `cls(workspace_dir=workspace_dir)`.
         2. Calls `registry.register_yaml(raw_yaml)` and returns `registry`.
 
         Note:
@@ -820,6 +1029,8 @@ class ToolRegistry:
         Args:
             raw_yaml: YAML string defining a versioned catalog, tool list, or
                 single tool mapping.
+            workspace_dir: Optional host workspace directory mounted to `/workspace`
+                when executing `standard-docker` tools.
 
         Returns:
             Populated `ToolRegistry` instance.
@@ -833,12 +1044,17 @@ class ToolRegistry:
             registry = ToolRegistry.from_yaml(yaml_str)
             ```
         """
-        registry = cls()
+        registry = cls(workspace_dir=workspace_dir)
         registry.register_yaml(raw_yaml)
         return registry
 
     @classmethod
-    def from_json(cls, raw_json: str) -> ToolRegistry:
+    def from_json(
+        cls,
+        raw_json: str,
+        *,
+        workspace_dir: Optional[Union[str, os.PathLike]] = None,
+    ) -> ToolRegistry:
         """Create a new `ToolRegistry` directly from a JSON string.
 
         Why it exists:
@@ -846,7 +1062,7 @@ class ToolRegistry:
             or single tool object cleanly alongside `from_yaml()` and `from_file()`.
 
         What it does:
-        1. Creates an empty `ToolRegistry` via `cls()`.
+        1. Creates an empty `ToolRegistry` via `cls(workspace_dir=workspace_dir)`.
         2. Calls `registry.register_json(raw_json)` and returns `registry`.
 
         Note:
@@ -855,6 +1071,8 @@ class ToolRegistry:
         Args:
             raw_json: JSON string defining a versioned catalog, tool list, or
                 single tool object.
+            workspace_dir: Optional host workspace directory mounted to `/workspace`
+                when executing `standard-docker` tools.
 
         Returns:
             Populated `ToolRegistry` instance.
@@ -869,7 +1087,7 @@ class ToolRegistry:
             registry = ToolRegistry.from_json('{"version": "1.0", "tools": [...]}')
             ```
         """
-        registry = cls()
+        registry = cls(workspace_dir=workspace_dir)
         registry.register_json(raw_json)
         return registry
 
@@ -879,6 +1097,8 @@ class ToolRegistry:
         items: Iterable[Mapping[str, Any]],
         *,
         version: str = SCHEMA_VERSION,
+        execution_environments: Optional[Iterable[ExecutionEnvironment]] = None,
+        workspace_dir: Optional[Union[str, os.PathLike]] = None,
     ) -> ToolRegistry:
         """Create a new `ToolRegistry` from a sequence/iterable of tool dictionaries.
 
@@ -889,7 +1109,7 @@ class ToolRegistry:
 
         What it does:
         1. Converts each mapping in `items` via `Tool.from_dict(dict(item))`.
-        2. Returns `cls(tools=built, version=version)`.
+        2. Returns `cls(tools=built, version=version, execution_environments=..., workspace_dir=...)`.
 
         Note:
             This is a `@classmethod` on `ToolRegistry` (`cls` is passed automatically).
@@ -897,6 +1117,8 @@ class ToolRegistry:
         Args:
             items: Iterable of tool dictionaries or OpenAI schema dictionaries.
             version: Catalog schema version string (defaults to `SCHEMA_VERSION`).
+            execution_environments: Optional iterable of `ExecutionEnvironment` configs.
+            workspace_dir: Optional host workspace directory mounted to `/workspace`.
 
         Returns:
             Populated `ToolRegistry` instance.
@@ -922,7 +1144,12 @@ class ToolRegistry:
                     f"Tool entry at index {idx} must be a mapping, got {type(item).__name__}."
                 )
             built.append(Tool.from_dict(dict(item)))
-        return cls(tools=built, version=version)
+        return cls(
+            tools=built,
+            version=version,
+            execution_environments=execution_environments,
+            workspace_dir=workspace_dir,
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize all registered tools into the versioned catalog dictionary.
@@ -932,16 +1159,20 @@ class ToolRegistry:
             that round-trips cleanly through `from_yaml()` and `from_file()`.
 
         What it does:
-        1. Serializes every tool via `tool.to_dict()`.
-        2. Returns `{"version": self.version, "tools": [...]}`.
+        1. Includes `"execution_environments"` when declared on the registry.
+        2. Serializes every tool via `tool.to_dict()`.
+        3. Returns the versioned catalog dictionary.
 
         Returns:
-            Versioned catalog dictionary containing serialized tool definitions.
+            Versioned catalog dictionary containing optional environments and tool definitions.
         """
-        return {
-            "version": self.version,
-            "tools": [tool.to_dict() for tool in self._tools.values()],
-        }
+        payload: Dict[str, Any] = {"version": self.version}
+        if self._execution_environments:
+            payload["execution_environments"] = [
+                env.to_dict() for env in self._execution_environments.values()
+            ]
+        payload["tools"] = [tool.to_dict() for tool in self._tools.values()]
+        return payload
 
     def to_json(self, indent: Optional[int] = 2) -> str:
         """Serialize the versioned tool catalog to a JSON string.
@@ -1020,7 +1251,7 @@ def _parse_catalog_payload(
     *,
     source: str,
     supported_versions: set[str],
-) -> Tuple[str, List[Dict[str, Any]]]:
+) -> Tuple[str, List[ExecutionEnvironment], List[Dict[str, Any]]]:
     """Validate a versioned `{"version": ..., "tools": [...]}` catalog mapping.
 
     Why it exists:
@@ -1030,8 +1261,9 @@ def _parse_catalog_payload(
     What it does:
     1. Checks `raw_data` is a `dict`.
     2. Checks `"version"` exists, is a non-empty string, and belongs to `supported_versions`.
-    3. Checks `"tools"` exists, is a `list`, and every item is a `dict`.
-    4. Returns `(version, items)`.
+    3. Parses optional `"execution_environments"` list into `ExecutionEnvironment` objects.
+    4. Checks `"tools"` exists, is a `list`, and every item is a `dict`.
+    5. Returns `(version, environments, items)`.
 
     Used in:
         `ToolRegistry.register_yaml()` and `ToolRegistry._parse_tools_file()`.
@@ -1042,10 +1274,12 @@ def _parse_catalog_payload(
         supported_versions: Set of allowed schema version strings.
 
     Returns:
-        2-tuple `(version, items)` containing the schema version and tool dicts.
+        3-tuple `(version, environments, items)`.
 
     Raises:
-        ValueError: If any root, `"version"`, or `"tools"` constraint fails.
+        ValueError: If any root, `"version"`, `"execution_environments"`, or `"tools"`
+            constraint fails.
+        TypeError: If an execution environment field has an invalid type.
     """
     if not isinstance(raw_data, dict):
         raise ValueError(
@@ -1067,6 +1301,36 @@ def _parse_catalog_payload(
             f"Supported versions: {sorted(supported_versions)}."
         )
 
+    environments: List[ExecutionEnvironment] = []
+    if "execution_environments" in raw_data:
+        raw_envs = raw_data["execution_environments"]
+        if not isinstance(raw_envs, list):
+            raise ValueError(
+                f"Expected 'execution_environments' to be a list in {source}, "
+                f"got {type(raw_envs).__name__}."
+            )
+        seen_env_names: set[str] = set()
+        default_count = 0
+        for idx, env_item in enumerate(raw_envs):
+            if not isinstance(env_item, dict):
+                raise ValueError(
+                    f"Execution environment entry at index {idx} in {source} must be a "
+                    f"mapping/object, got {type(env_item).__name__}."
+                )
+            env_obj = ExecutionEnvironment.from_dict(env_item)
+            if env_obj.name in seen_env_names:
+                raise ValueError(
+                    f"Duplicate execution environment '{env_obj.name}' in {source}."
+                )
+            seen_env_names.add(env_obj.name)
+            if env_obj.default:
+                default_count += 1
+            environments.append(env_obj)
+        if default_count > 1:
+            raise ValueError(
+                f"Only one execution environment in {source} may set 'default: true'."
+            )
+
     if "tools" not in raw_data:
         raise ValueError(f"Expected top-level 'tools' key in {source}.")
     items = raw_data["tools"]
@@ -1080,4 +1344,4 @@ def _parse_catalog_payload(
                 f"Tool entry at index {idx} in {source} must be a mapping/object, "
                 f"got {type(item).__name__}."
             )
-    return version, items
+    return version, environments, items

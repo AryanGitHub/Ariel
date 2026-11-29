@@ -337,6 +337,18 @@ class Agent:
         self.client.context_memory = restored
         return restored
 
+    def close(self) -> None:
+        """Stop and remove any shared Docker containers created by this agent's tools."""
+        self.tools.close()
+
+    def __enter__(self) -> Agent:
+        """Enter context manager returning this `Agent`."""
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Exit context manager and release any Docker execution containers."""
+        self.close()
+
     def spawn(
         self,
         *,
@@ -816,4 +828,11 @@ def _resolve_agent_tools(
             raise ValueError(f"Duplicate tool '{tool.name}' in Agent 'tools' list.")
         seen_names.add(tool.name)
         selected.append(tool)
+    if tool_registry is not None:
+        return ToolRegistry(
+            selected,
+            version=tool_registry.version,
+            execution_environments=tool_registry.execution_environments.values(),
+            workspace_dir=tool_registry.workspace_dir,
+        )
     return ToolRegistry(selected)

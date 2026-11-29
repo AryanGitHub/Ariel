@@ -6,10 +6,18 @@ This document defines the YAML (and JSON) schema for configuring LLM tools compa
 
 ## 1. Catalog Schema Definition (`ToolRegistry.from_file` / `from_yaml`)
 
-A tools catalog YAML file starts with a top-level mapping containing a string `version` and a `tools` list of tool definitions.
+A tools catalog YAML file starts with a top-level mapping containing a string `version`, an optional `execution_environments` list (`native` or `standard-docker`), and a `tools` list of tool definitions.
 
 ```yaml
 version: "1.0"
+execution_environments:
+  - name: py_sandbox
+    type: standard-docker
+    shared: true        # default; reuse one background container per registry
+    default: true       # used when a tool omits `execution_environment`
+  - name: clean_sandbox
+    type: standard-docker
+    shared: false       # start a fresh container per tool call and remove it afterward
 tools:
   - name: add
     description: Add two integers and return their sum.
@@ -28,6 +36,7 @@ tools:
       additionalProperties: false
     strict: true
     handler: my_tools:add
+    execution_environment: native
 
   - name: check_status
     description: Check git working tree status.
@@ -46,7 +55,19 @@ tools:
 | Field | Type | Required | Constraints / Notes |
 | --- | --- | --- | --- |
 | `version` | `string` | Yes | Must be a quoted string (currently `"1.0"`) |
+| `execution_environments` | `list[object]` | No | Optional list of named execution environments (`native` or `standard-docker`) |
 | `tools` | `list[object]` | Yes | List of `Tool` entries |
+
+### Execution Environment Keys (`execution_environments[]`)
+
+| Field | Type | Required | Default | Constraints / Notes |
+| --- | --- | --- | --- | --- |
+| `name` | `string` | Yes | — | Unique non-empty identifier referenced by `Tool.execution_environment` |
+| `type` | `string` | Yes | — | `"native"` (host) or `"standard-docker"` (managed `python:3.12-slim` sandbox; requires optional `pip install docker`) |
+| `shared` | `boolean` | No | `true` | For `"standard-docker"`, `true` keeps one background container open across calls (`exec_run`); `false` spins up a fresh container per call |
+| `default` | `boolean` | No | `false` | Fallback runtime when a tool omits `execution_environment` (at most one entry may set `true`; otherwise defaults to `"native"`) |
+
+> **Fixed `standard-docker` sandbox policy:** `standard-docker` mounts only the registry's `workspace_dir` (default: current working directory) to `/workspace` (`rw`), passes an empty container `environment` (host `.env` / LLM API keys are never forwarded), applies `cap_drop: ["ALL"]`, `no-new-privileges:true`, `512m` memory, `64` PIDs, and `1.0` CPU, enforces `timeout` both inside the container and at the Docker socket, and falls back to `docker context inspect` when `DOCKER_HOST` is unset.
 
 ### Tool Item Keys
 
@@ -60,9 +81,10 @@ tools:
 | `command` | `list[string] \| null` | No | `null` | Optional external CLI argv template list like `["python", "script.py", "--", "{arg}"]` executed with `shell=False` and `stdin=DEVNULL` (mutually exclusive with `handler`; never sent to OpenAI) |
 | `timeout` | `number \| null` | No | `null` *(30s when running `command`)* | Optional subprocess timeout in seconds (`> 0`); only valid with `command`; never sent to OpenAI |
 | `max_output_chars` | `integer \| null` | No | `null` *(16000 when running `command`)* | Optional max output character limit (`> 0`) before truncation; never sent to OpenAI |
-| `working_dir` | `string \| null` | No | `null` | Optional working directory (`cwd`) for running `command`; only valid with `command`; never sent to OpenAI |
+| `working_dir` | `string \| null` | No | `null` | Optional working directory (`cwd`) for running `command` (must resolve inside `/workspace` for `standard-docker`); only valid with `command`; never sent to OpenAI |
+| `execution_environment` | `string \| null` | No | `null` | Optional environment name from `execution_environments` (or `"native"`); `null` uses the `default: true` environment or implicit `"native"`; never sent to OpenAI |
 
-*(Note: `Tool.from_dict()` also accepts the wrapped OpenAI format `{"type": "function", "function": {"name": ..., "description": ..., "parameters": ...}}`, plus optional outer `"handler"`, `"command"`, `"timeout"`, `"max_output_chars"`, or `"working_dir"`.)*
+*(Note: `Tool.from_dict()` also accepts the wrapped OpenAI format `{"type": "function", "function": {"name": ..., "description": ..., "parameters": ...}}`, plus optional outer `"handler"`, `"command"`, `"timeout"`, `"max_output_chars"`, `"working_dir"`, or `"execution_environment"`.)*
 
 > **Tip against CLI flag injection:** When passing file paths or free-form arguments to tools like `git`, `grep`, or `cat`, include `"--"` before positional `{arg}` placeholders (for example `["cat", "--", "{file_path}"]`) so values starting with `-` are not parsed as CLI flags.
 

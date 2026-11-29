@@ -13,6 +13,7 @@ Lightweight, strictly validated building blocks in Python for configuring LLM mo
 | [`llm_client.py`](llm_client.py) | `LLMClient`, `resolve_litellm_model_name()`, and `run_llm_call()` wrapper around `litellm` | [Runtime & History](readMes/agent_runtime.md) |
 | [`message_history.py`](message_history.py) | `MessageHistory` enforcing OpenAI message ordering, tool-call pairing, JSON roundtrips, and rollback | [Runtime & History](readMes/agent_runtime.md) |
 | [`tools.py`](tools.py) | `Tool` definitions, JSON Schema / `strict=True` validation, lazy `"module:func"` handlers, and sandboxed CLI `command` execution | [Tools Schema](readMes/tools_yaml_schema.md) |
+| [`standard_docker_environment.py`](standard_docker_environment.py) | `ExecutionEnvironment` config and optional `standard-docker` container runtime using the Python `docker` SDK | [Tools Schema](readMes/tools_yaml_schema.md) |
 | [`tool_registry.py`](tool_registry.py) | `ToolRegistry` catalog for loading/registering tools, `.bind()` / `.bind_many()`, `subset()`, and OpenAI `tools=[...]` export | [Tools Schema](readMes/tools_yaml_schema.md) |
 | [`function_to_tool_decorator.py`](function_to_tool_decorator.py) | Standalone `@function_to_tool` / `@tool` decorator converting typed Python functions into callable `DecoratedTool(Tool)` objects | [Decorator Guide](readMes/function_to_tool_decorator.md) |
 | [`runtime.py`](runtime.py) | `AgentRuntime` and `run_agent_loop()` running a bounded `while True` tool loop with atomic per-turn rollback | [Runtime & History](readMes/agent_runtime.md) |
@@ -26,6 +27,8 @@ Lightweight, strictly validated building blocks in Python for configuring LLM mo
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+# Optional: enable isolated `standard-docker` tool execution
+# pip install docker
 ```
 
 ---
@@ -189,12 +192,13 @@ print(agent.run("What is 19 + 23?"))
   - [`examples/example_llm_client.py`](examples/example_llm_client.py) — preview mode by default; pass `RUN_LIVE_LLM_CALLS=1` to invoke LiteLLM
   - [`examples/example_function_to_tool_decorator.py`](examples/example_function_to_tool_decorator.py) — `@function_to_tool` / `@tool` schemas, `strict=True`, coercion, and `Agent` wiring (simulated by default; `RUN_LIVE_LLM_CALLS=1` for live)
   - [`examples/example_agent_and_tools.py`](examples/example_agent_and_tools.py) — end-to-end `ModelRegistry`, `ToolRegistry` (YAML + CLI + `@tool`), `Agent.from_file()`, history persistence, and `spawn()` (simulated by default; `RUN_LIVE_LLM_CALLS=1` for live)
+  - [`examples/example_standard_docker_environment.py`](examples/example_standard_docker_environment.py) — `execution_environments` (`standard-docker` shared vs one-shot + `native` opt-out), hardened container settings, and `with Agent(...)` cleanup (simulated by default; `RUN_LIVE_DOCKER=1` for live Docker)
 
 ---
 
 ## Running Tests
 
-Unit tests use `unittest` and mock external `litellm` API calls (no network access or API keys needed):
+Unit tests use `unittest` and mock external `litellm` and `docker` SDK calls (no network access, API keys, or running Docker daemon needed):
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v

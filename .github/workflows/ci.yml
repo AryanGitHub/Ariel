@@ -49,6 +49,7 @@ jobs:
             message_history.py \
             model_registry.py \
             runtime.py \
+            standard_docker_environment.py \
             tool_registry.py \
             tools.py \
             examples \
@@ -67,5 +68,6 @@ jobs:
             message_history \
             model_registry \
             runtime \
+            standard_docker_environment \
             tool_registry \
             tools > /dev/null

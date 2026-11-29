@@ -6,8 +6,12 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+import standard_docker_environment
+from standard_docker_environment import ExecutionEnvironment
 from tool_registry import ToolRegistry
 from tools import Tool
 
@@ -777,6 +781,162 @@ tools:
             with self.subTest(bad_items=bad_items):
                 with self.assertRaises(TypeError):
                     ToolRegistry.from_dicts(bad_items)  # type: ignore[arg-type]
+
+    def test_execution_environments_catalog_routing_and_validation(self) -> None:
+        yaml_catalog = """
+version: "1.0"
+execution_environments:
+  - name: py_sandbox
+    type: standard-docker
+    shared: true
+    default: true
+  - name: clean_iso
+    type: standard-docker
+    shared: false
+tools:
+  - name: default_cmd
+    description: Uses default py_sandbox environment.
+    command: ["python", "--version"]
+  - name: one_shot_cmd
+    description: Uses isolated container per call.
+    command: ["echo", "hi"]
+    execution_environment: clean_iso
+  - name: host_cmd
+    description: Runs natively on host.
+    command: ["echo", "host"]
+    execution_environment: native
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = ToolRegistry.from_yaml(yaml_catalog, workspace_dir=tmp)
+            self.assertEqual(registry.default_execution_environment, "py_sandbox")
+            self.assertEqual(
+                set(registry.execution_environments.keys()), {"py_sandbox", "clean_iso"}
+            )
+            self.assertEqual(registry.workspace_dir, tmp)
+
+            # Never leak execution_environment into OpenAI schemas, preserve in to_dict
+            for openai_tool in registry.to_openai_tools():
+                self.assertNotIn("execution_environment", openai_tool["function"])
+                self.assertNotIn("execution_environment", openai_tool)
+            exported = registry.to_dict()
+            self.assertEqual(len(exported["execution_environments"]), 2)
+            self.assertEqual(
+                ToolRegistry.from_yaml(
+                    json.dumps(exported), workspace_dir=tmp
+                ).to_dict(),
+                exported,
+            )
+
+            # subset preserves environments and workspace_dir
+            sub = registry.subset(["default_cmd"])
+            self.assertEqual(set(sub.execution_environments.keys()), {"py_sandbox", "clean_iso"})
+            self.assertEqual(sub.workspace_dir, tmp)
+
+            # OpenAI wrapped dict preserves outer execution_environment
+            wrapped = Tool.from_dict(
+                {
+                    "type": "function",
+                    "function": {"name": "w", "description": "Wrapped."},
+                    "execution_environment": "clean_iso",
+                }
+            )
+            self.assertEqual(wrapped.execution_environment, "clean_iso")
+
+            # Native tool executes directly without touching Docker
+            with patch.object(standard_docker_environment, "docker", None):
+                native_out = registry.execute("host_cmd", {})
+            self.assertEqual(native_out.strip(), "host")
+
+            # Docker-bound tools delegate to DockerEnvironmentManager with resolved env
+            with patch(
+                "standard_docker_environment.DockerEnvironmentManager.execute_tool",
+                return_value="docker-ok",
+            ) as mock_exec, patch(
+                "standard_docker_environment.DockerEnvironmentManager.close"
+            ) as mock_close:
+                with registry:
+                    res = registry.execute("one_shot_cmd", {})
+                self.assertEqual(res, "docker-ok")
+                mock_exec.assert_called_once()
+                _, kwargs = mock_exec.call_args
+                self.assertEqual(kwargs["env"].name, "clean_iso")
+                self.assertFalse(kwargs["env"].shared)
+                mock_close.assert_called_once()
+
+    def test_execution_environment_errors_and_atomicity(self) -> None:
+        with self.assertRaises(TypeError):
+            Tool(name="bad_type", description="x", execution_environment=123)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            Tool(name="blank_env", description="x", execution_environment="   ")
+
+        # Duplicate env names, multiple defaults, unknown referenced env
+        for bad_yaml in (
+            """
+version: "1.0"
+execution_environments:
+  - name: dup
+    type: native
+  - name: dup
+    type: standard-docker
+tools: []
+""",
+            """
+version: "1.0"
+execution_environments:
+  - name: a
+    type: native
+    default: true
+  - name: b
+    type: standard-docker
+    default: true
+tools: []
+""",
+            """
+version: "1.0"
+execution_environments:
+  - name: py
+    type: standard-docker
+tools:
+  - name: broken
+    description: Unknown env ref.
+    command: ["echo", "hi"]
+    execution_environment: nonexistent
+""",
+            """
+version: "1.0"
+execution_environments: not-a-list
+tools: []
+""",
+        ):
+            with self.subTest(bad_yaml=bad_yaml):
+                with self.assertRaises(ValueError):
+                    ToolRegistry.from_yaml(bad_yaml)
+
+        # Failed catalog load must leave existing registry state untouched
+        reg = ToolRegistry(
+            execution_environments=[ExecutionEnvironment(name="host", type="native")]
+        )
+        reg.register(Tool(name="keep_me", description="Keep.", command=["echo", "ok"]))
+        with self.assertRaises(ValueError):
+            reg.register_yaml(
+                """
+version: "1.0"
+execution_environments:
+  - name: sandbox
+    type: standard-docker
+tools:
+  - name: valid_one
+    description: Ok.
+    command: ["echo", "1"]
+    execution_environment: sandbox
+  - name: broken_two
+    description: Bad ref.
+    command: ["echo", "2"]
+    execution_environment: missing_env
+"""
+            )
+        self.assertEqual(reg.names(), ["keep_me"])
+        self.assertEqual(list(reg.execution_environments.keys()), ["host"])
 
 
 if __name__ == "__main__":

@@ -123,6 +123,9 @@ child = agent.spawn(name="readonly-helper", tool_names=["add"], max_iterations=3
 # Persist or restore validated conversation history
 agent.save_history("history.json")
 agent.load_history("history.json")
+
+# Release shared `standard-docker` containers explicitly or via `with Agent(...) as agent:`
+agent.close()
 ```
 
 ### Loading from YAML or JSON Configs (`from_yaml`, `from_json`, `from_file`)

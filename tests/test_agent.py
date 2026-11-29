@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from agent import Agent
+from standard_docker_environment import ExecutionEnvironment
 from llm_model import LLMModel, SDKType
 from message_history import MessageHistory, MessageValidationError
 from model_registry import ModelRegistry
@@ -261,6 +262,44 @@ tools: tools.yaml
             Agent.from_yaml("")
         with self.assertRaises(ValueError):
             Agent.from_json("[]")
+
+    def test_docker_environment_preserved_across_tools_and_context_manager(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shared_reg = ToolRegistry.from_yaml(
+                """
+version: "1.0"
+execution_environments:
+  - name: sandbox
+    type: standard-docker
+    shared: true
+    default: true
+tools:
+  - name: run_cmd
+    description: Run isolated command.
+    command: ["echo", "hi"]
+""",
+                workspace_dir=tmp,
+            )
+            agent = Agent.from_dict(
+                {"model": "gpt-4o", "tools": ["run_cmd"]},
+                model_registry=self.model_registry,
+                tool_registry=shared_reg,
+            )
+            self.assertEqual(agent.tools.workspace_dir, tmp)
+            self.assertEqual(agent.tools.default_execution_environment, "sandbox")
+            self.assertEqual(
+                agent.tools.execution_environments["sandbox"],
+                ExecutionEnvironment(name="sandbox", type="standard-docker", shared=True, default=True),
+            )
+
+            with patch.object(agent.tools, "close") as mock_close:
+                with agent as entered:
+                    self.assertIs(entered, agent)
+                mock_close.assert_called_once()
+
+            child = agent.spawn(name="helper", tool_names=["run_cmd"])
+            self.assertEqual(child.tools.workspace_dir, tmp)
+            self.assertEqual(child.tools.default_execution_environment, "sandbox")
 
 
 if __name__ == "__main__":
